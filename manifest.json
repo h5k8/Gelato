@@ -1,0 +1,21 @@
+[
+  {
+    "guid": "94EA4E14-8163-4989-96FE-0A2094BC2D6A",
+    "name": "Gelato",
+    "owner": "h5k8",
+    "category": "General",
+    "overview": "Stremio addons as Jellyfin library items (h5k8 fork).",
+    "description": "lostb1t/Gelato plus private search titles and a configurable addon timeout, synced with upstream main.",
+    "imageUrl": "https://raw.githubusercontent.com/lostb1t/Gelato/main/banner.png",
+    "versions": [
+      {
+        "version": "0.26.31.1001",
+        "changelog": "Fork build a948d5d (upstream main + fork commits).",
+        "targetAbi": "12.1.0.0",
+        "sourceUrl": "https://github.com/h5k8/Gelato/releases/download/h5k8-v0.26.31.1001/gelato_0.26.31.1001.zip",
+        "checksum": "934d5100f0b87ee7ce0fb55434cdcbf1",
+        "timestamp": "2026-12-10T00:33:13Z"
+      }
+    ]
+  }
+]
