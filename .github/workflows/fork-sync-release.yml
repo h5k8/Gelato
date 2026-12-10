@@ -117,7 +117,7 @@ jobs:
         run: |
           set -euo pipefail
           notes=$(git log --no-merges --format='- %s' -15)
-          gh release create "h5k8-v$V" "gelato_$V.zip" --target "$(git rev-parse HEAD)" \
+          gh release create -R "$GITHUB_REPOSITORY" "h5k8-v$V" "gelato_$V.zip" --target "$(git rev-parse HEAD)" \
             --title "Gelato $V (h5k8 fork)" --notes "Built from $(git rev-parse --short HEAD).
 
           Recent commits:
