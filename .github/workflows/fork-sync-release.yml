@@ -1,0 +1,168 @@
+# Fork-only: keeps h5k8/Gelato main = lostb1t/Gelato main + this fork's commits, and publishes a
+# Jellyfin plugin repository for it (branch jellyfin-repo, manifest.json).
+#
+# - Every 3 hours (and on demand) merges new upstream commits into main. A merge conflict fails the
+#   run (GitHub emails the failure) and leaves main untouched.
+# - Whenever main has changed since the last fork release, builds Gelato.dll, creates release
+#   h5k8-v<version> and adds it to manifest.json.
+# - Version: upstream a.b.c.d becomes a.b.c.(d*1000+n), n counting the fork builds of that upstream
+#   version, so it sorts above the upstream release it is based on and below the next one.
+name: Fork sync and release
+
+on:
+  schedule:
+    - cron: "17 */3 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: fork-sync-release
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/lostb1t/Gelato.git
+  REPO_BRANCH: jellyfin-repo
+
+jobs:
+  sync-release:
+    if: github.repository == 'h5k8/Gelato'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Merge upstream main
+        id: sync
+        run: |
+          set -euo pipefail
+          git config user.name "h5k8"
+          git config user.email "h5k8@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM"
+          git fetch --no-tags upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Upstream has nothing new."
+          else
+            echo "New upstream commits:"; git log --oneline HEAD..upstream/main
+            git merge --no-edit -m "chore: merge upstream lostb1t/Gelato main" upstream/main
+            git push origin HEAD:main
+          fi
+
+      - name: Decide version
+        id: ver
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git fetch --tags --force origin
+          last=$(git tag -l 'h5k8-v*' --sort=-v:refname | head -1)
+          if [ -n "$last" ] && [ -z "$(git diff --name-only "$last" HEAD -- . ':(exclude).github')" ]; then
+            echo "main unchanged since $last: nothing to release."
+            echo "release=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          up=$(sed -n 's/^version: *"\(.*\)"/\1/p' build.yaml)
+          IFS=. read -r a b c d <<< "$up"
+          base=$((d * 1000))
+          n=1
+          while git rev-parse -q --verify "refs/tags/h5k8-v$a.$b.$c.$((base + n))" >/dev/null; do n=$((n + 1)); done
+          v="$a.$b.$c.$((base + n))"
+          echo "Upstream $up -> fork $v"
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "abi=$(sed -n 's/^targetAbi: *"\(.*\)"/\1/p' build.yaml)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-dotnet@v4
+        if: steps.ver.outputs.release == 'true'
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Build
+        if: steps.ver.outputs.release == 'true'
+        env:
+          V: ${{ steps.ver.outputs.version }}
+          ABI: ${{ steps.ver.outputs.abi }}
+        run: |
+          set -euo pipefail
+          dotnet publish Gelato.csproj -c Release -o out -p:Version="$V" -p:AssemblyVersion="$V" -p:FileVersion="$V"
+          mkdir pkg && cp out/Gelato.dll pkg/
+          python3 - <<'PY'
+          import json, os, datetime
+          json.dump({
+            "category": "General",
+            "changelog": "Fork build of lostb1t/Gelato main with private search titles and a configurable addon timeout.",
+            "description": "Gelato (h5k8 fork): lostb1t/Gelato plus private search titles and a configurable addon timeout.",
+            "guid": "94ea4e14-8163-4989-96fe-0a2094bc2d6a",
+            "imageUrl": "https://raw.githubusercontent.com/lostb1t/Gelato/main/banner.png",
+            "name": "Gelato",
+            "overview": "Stremio addons as Jellyfin library items (h5k8 fork).",
+            "owner": "h5k8",
+            "targetAbi": os.environ["ABI"],
+            "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "version": os.environ["V"],
+          }, open("pkg/meta.json", "w"), indent=2)
+          PY
+          (cd pkg && zip -q "../gelato_$V.zip" Gelato.dll meta.json)
+          md5sum "gelato_$V.zip" | cut -d' ' -f1 > md5.txt
+
+      - name: Release
+        if: steps.ver.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          notes=$(git log --no-merges --format='- %s' -15)
+          gh release create "h5k8-v$V" "gelato_$V.zip" --target "$(git rev-parse HEAD)" \
+            --title "Gelato $V (h5k8 fork)" --notes "Built from $(git rev-parse --short HEAD).
+
+          Recent commits:
+          $notes"
+
+      - name: Update Jellyfin manifest
+        if: steps.ver.outputs.release == 'true'
+        env:
+          V: ${{ steps.ver.outputs.version }}
+          ABI: ${{ steps.ver.outputs.abi }}
+        run: |
+          set -euo pipefail
+          export MD5=$(cat md5.txt) SHA=$(git rev-parse --short HEAD)
+          git worktree add -f repo-branch "origin/$REPO_BRANCH" 2>/dev/null \
+            || { git worktree add --detach repo-branch; (cd repo-branch && git checkout --orphan "$REPO_BRANCH" && git rm -rqf .); }
+          cd repo-branch
+          python3 - <<'PY'
+          import json, os, datetime
+          path = "manifest.json"
+          try:
+              data = json.load(open(path))
+          except FileNotFoundError:
+              data = [{
+                  "guid": "94EA4E14-8163-4989-96FE-0A2094BC2D6A",
+                  "name": "Gelato",
+                  "owner": "h5k8",
+                  "category": "General",
+                  "overview": "Stremio addons as Jellyfin library items (h5k8 fork).",
+                  "description": "lostb1t/Gelato plus private search titles and a configurable addon timeout, synced with upstream main.",
+                  "imageUrl": "https://raw.githubusercontent.com/lostb1t/Gelato/main/banner.png",
+                  "versions": [],
+              }]
+          v = os.environ["V"]
+          versions = [x for x in data[0]["versions"] if x["version"] != v]
+          versions.insert(0, {
+              "version": v,
+              "changelog": f"Fork build {os.environ['SHA']} (upstream main + fork commits).",
+              "targetAbi": os.environ["ABI"],
+              "sourceUrl": f"https://github.com/h5k8/Gelato/releases/download/h5k8-v{v}/gelato_{v}.zip",
+              "checksum": os.environ["MD5"],
+              "timestamp": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+          })
+          data[0]["versions"] = versions[:15]
+          json.dump(data, open(path, "w"), indent=2)
+          PY
+          git add manifest.json
+          git commit -q -m "repo: Gelato $V"
+          git push origin "HEAD:$REPO_BRANCH"
