@@ -115,6 +115,7 @@ public class InsertActionFilter(
             insertable
             && libraryManager.GetItemById(guid) is Series localSeries
             && !localSeries.HasStremioId()
+            && !localSeries.IsChannelItem()
         )
         {
             await HandleLocalSeriesAsync(userId, localSeries, ctx.HttpContext.RequestAborted);

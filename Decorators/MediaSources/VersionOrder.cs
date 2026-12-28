@@ -17,6 +17,7 @@ internal sealed class VersionOrder(
     MediaSourceManagerDecorator decorator,
     ILibraryManager libraryManager,
     IUserDataManager userDataManager,
+    Lazy<GelatoManager> manager,
     GelatoCache cache
 )
 {
@@ -72,7 +73,7 @@ internal sealed class VersionOrder(
     // The binge group an episode follows, per user: the group of the stream the episode before it
     // is played with. Kept in memory only: it is for the episode that plays next, and playing the
     // episode before it sets it again.
-    private static string BingeKey(Guid userId, Guid itemId) => $"{userId}|{itemId}";
+    internal static string BingeKey(Guid userId, Guid itemId) => $"{userId}|{itemId}";
 
     /// <summary>
     /// Makes <paramref name="next"/> follow the binge group of the stream <paramref name="played"/>
@@ -84,14 +85,36 @@ internal sealed class VersionOrder(
     /// </summary>
     public void FollowBingeGroup(BaseItem played, string? mediaSourceId, BaseItem next, User user)
     {
+        var key = BingeKey(user.Id, next.Id);
         var group = FindPlayedRow(played, mediaSourceId, user)?.GelatoData<string>("bingeGroup");
         if (string.IsNullOrEmpty(group))
         {
-            cache.Remove(GelatoCache.BingeGroups, BingeKey(user.Id, next.Id));
+            cache.Remove(GelatoCache.BingeGroups, key);
             return;
         }
 
-        cache.Set(GelatoCache.BingeGroups, BingeKey(user.Id, next.Id), group);
+        var known =
+            cache.TryGet(GelatoCache.BingeGroups, key, out string? follows) && follows == group;
+        cache.Set(GelatoCache.BingeGroups, key, group);
+        if (known || next is not Video video)
+            return;
+
+        // Synced before it followed the group: a stream of it past the limit was left out, and the
+        // next sync takes it.
+        var rows = _libraryManager
+            .GetLinkedAlternateVersions(video)
+            .Where(v =>
+                v.IsStreamRow()
+                && (v.GelatoData<List<Guid>>("userIds")?.Contains(user.Id) ?? false)
+            )
+            .ToList();
+        if (
+            rows.Count >= GelatoManager.MaxVersions
+            && !rows.Exists(v => v.GelatoData<string>("bingeGroup") == group)
+        )
+        {
+            manager.Value.ResetStreamSync(next.Id);
+        }
     }
 
     /// <summary>The stream row a playback of the item plays, null for a file.</summary>
@@ -148,12 +171,31 @@ internal sealed class VersionOrder(
     /// video a debrid service serves for a file it does not have (8 or 30 s; 17 of 117 probed
     /// movie rows on a production library). Such a row is listed after the others, so it is
     /// neither the default nor what playback moves on to before them. Its name stays as the addon
-    /// sent it, and it is not hidden: the title may have nothing else.
+    /// sent it, and it is not hidden: the title may have nothing else. A row that kept RemuxDB's
+    /// details over the clip's is one for a day (<see cref="ServedClipLately"/>).
     /// </summary>
     internal static bool IsShortClip(BaseItem row, BaseItem? primary) =>
+        HasClipDetails(row, primary) || ServedClipLately(row);
+
+    /// <summary>Whether the details stored on the row are such a clip's.</summary>
+    internal static bool HasClipDetails(BaseItem row, BaseItem? primary) =>
+        RunsLikeClip(row, primary)
+        && row.GelatoData<string>("mediaInfo") == RemuxDbService.SourceProbe;
+
+    /// <summary>Whether the row runs as such a clip does, as it does right after a probe of one.</summary>
+    internal static bool RunsLikeClip(BaseItem row, BaseItem? primary) =>
         primary?.RunTimeTicks > ShortClipTitle.Ticks
         && row.RunTimeTicks is long ticks
         && ticks > 0
-        && ticks < ShortClip.Ticks
-        && row.GelatoData<string>("mediaInfo") == RemuxDbService.SourceProbe;
+        && ticks < ShortClip.Ticks;
+
+    private static readonly TimeSpan ServedClipFor = TimeSpan.FromDays(1);
+
+    /// <summary>
+    /// Whether a probe of the last day found such a clip where RemuxDB knows the file, whose
+    /// details the row kept. After that the stream gets another chance in the addon's order.
+    /// </summary>
+    internal static bool ServedClipLately(BaseItem row) =>
+        row.GelatoData<DateTime?>(RemuxDbService.ServedClipKey) is { } at
+        && DateTime.UtcNow - at < ServedClipFor;
 }

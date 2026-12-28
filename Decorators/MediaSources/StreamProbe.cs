@@ -55,9 +55,10 @@ internal sealed class StreamProbe(
 
     /// <summary>
     /// Saves an item after its probe, as a writer of its movie/episode's rows. Not when it was
-    /// deleted while the probe ran: saving it would bring it back.
+    /// deleted while the probe ran: saving it would bring it back. Nor when
+    /// <paramref name="beforeSave"/> answers false.
     /// </summary>
-    internal Task SaveProbedAsync(BaseItem probed, Action? beforeSave, CancellationToken ct) =>
+    internal Task SaveProbedAsync(BaseItem probed, Func<bool>? beforeSave, CancellationToken ct) =>
         _manager.Value.RunExclusiveAsync(
             (probed as Video)?.PrimaryVersionId ?? probed.Id,
             async token =>
@@ -89,10 +90,27 @@ internal sealed class StreamProbe(
                     }
                 }
 
-                beforeSave?.Invoke();
+                if (beforeSave?.Invoke() is false)
+                    return;
+
                 await saved
                     .UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, token)
                     .ConfigureAwait(false);
+
+                // A library folder that leaves moves its movies and their rows without waiting for
+                // a writer. A save that crosses it puts the row back into the old folder, and
+                // Jellyfin deletes it with that one. The movie is moved before its rows.
+                if (
+                    saved is Video { PrimaryVersionId: { } primaryId } row
+                    && row.IsStreamRow()
+                    && _libraryManager.GetItemById(primaryId) is { } primary
+                    && primary.ParentId != row.ParentId
+                )
+                {
+                    row.ParentId = primary.ParentId;
+                    await row.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, token)
+                        .ConfigureAwait(false);
+                }
             },
             ct
         );
@@ -167,30 +185,35 @@ internal sealed class StreamProbe(
                 }
 
                 var libraryOptions = _libraryManager.GetLibraryOptions(row);
-                var before = remuxDb.GetStreams(rowId);
+                if (remuxDb.GetRemuxDbDetails(row) is not { } before)
+                    return;
+
                 await ProbeStreamAsync(row, row.Path, CancellationToken.None)
                     .ConfigureAwait(false);
 
-                // As a writer of the movie's rows: a sync meanwhile may have deleted this one, and
-                // saving it would bring it back.
-                await _manager
-                    .Value.RunExclusiveAsync(
-                        row.PrimaryVersionId ?? rowId,
-                        async ct =>
+                await SaveProbedAsync(
+                        row,
+                        () =>
                         {
-                            if (_libraryManager.GetItemById(rowId) is null)
-                                return;
+                            if (remuxDb.FoundClip(row))
+                            {
+                                remuxDb.RestoreOverClip(row, before);
+                                return true;
+                            }
 
                             if (!remuxDb.OnProbed(row, libraryOptions))
                             {
                                 // A dead link: keep RemuxDB's, and try again on the next playback.
-                                remuxDb.RestoreStreams(rowId, before);
-                                return;
+                                remuxDb.Restore(row, before);
+                                return false;
                             }
 
-                            remuxDb.CompareWithProbe(rowId, before, remuxDb.GetStreams(rowId));
-                            await row.UpdateToRepositoryAsync(ItemUpdateType.MetadataEdit, ct)
-                                .ConfigureAwait(false);
+                            remuxDb.CompareWithProbe(
+                                rowId,
+                                before.Streams,
+                                remuxDb.GetStreams(rowId)
+                            );
+                            return true;
                         },
                         CancellationToken.None
                     )

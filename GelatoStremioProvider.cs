@@ -183,11 +183,14 @@ public class GelatoStremioProvider(
     /// <c>tmdb:</c>, ...) and, when it has one, its <c>imdb_id</c>. An addon's meta resource does
     /// not have to accept both formats - AIOStreams' tmdb-addon preset declares only <c>tmdb:</c>
     /// and answers 404 for an IMDb id - so asking for one id alone can fail although the addon has
-    /// the meta under the other one.
+    /// the meta under the other one. The answer keeps the result's TMDB id
+    /// (<see cref="StremioMeta.WithTmdbId"/>).
     /// </summary>
     public async Task<StremioMeta?> GetMetaAsync(StremioMeta meta, TimeSpan? ttl = null)
     {
-        return await GetMetaAsync([meta.ImdbId, meta.Id], meta.Type, ttl).ConfigureAwait(false);
+        var answer = await GetMetaAsync([meta.ImdbId, meta.Id], meta.Type, ttl)
+            .ConfigureAwait(false);
+        return answer?.WithTmdbId(meta.TmdbIdOfId(), meta.Type);
     }
 
     /// <summary>
@@ -1024,6 +1027,23 @@ public class StremioMeta
     [JsonPropertyName("_metaProvider")]
     public string? MetaProvider { get; set; }
 
+    /// <summary>The weekdays a running series airs on, from AIOMetadata 3.6 and later.</summary>
+    [JsonConverter(typeof(StringOrArrayConverter))]
+    public string? AirDays { get; set; }
+
+    /// <summary>
+    /// The time of day it airs at ("03:00"), sent along with <see cref="AirDays"/> and left out
+    /// when the provider has none.
+    /// </summary>
+    [JsonConverter(typeof(StringOrArrayConverter))]
+    public string? AirTime { get; set; }
+
+    /// <summary>
+    /// The TMDB id the title was asked for by, when the addon answered under another id.
+    /// </summary>
+    [JsonIgnore]
+    public string? KnownTmdbId { get; private set; }
+
     public DateTime? Released { get; set; }
 
     [JsonConverter(typeof(SafeStringEnumConverter<StremioStatus>))]
@@ -1079,6 +1099,12 @@ public class StremioMeta
         if (!string.IsNullOrWhiteSpace(TmdbIdExtra))
         {
             dict[nameof(MetadataProvider.Tmdb)] = TmdbIdExtra;
+        }
+
+        // The id the library item gets, so what is looked up for it goes by the same one.
+        if (KnownTmdbId is not null)
+        {
+            dict[nameof(MetadataProvider.Tmdb)] = KnownTmdbId;
         }
 
         if (!string.IsNullOrWhiteSpace(TvdbIdExtra))
@@ -1158,24 +1184,35 @@ public class StremioMeta
     /// Moves guessed release times of a series and its episodes to the start of the release day.
     /// </summary>
     /// <remarks>
-    /// TMDB has no air times, so AIOMetadata sends 20:00 in the country of origin for a series it
-    /// takes from TMDB (noon UTC for a country it does not know). The unreleased filter hid an
-    /// episode out since the morning until then. Other providers send real times, and a real
-    /// 20:00 looks the same, so only the provider tells them apart. Only for a meta as the addon
-    /// sent it: a second call would take the start of the day for a guess.
+    /// Without an air time AIOMetadata sends 20:00 in the country of origin (noon UTC for a country
+    /// it does not know). The unreleased filter hid an episode out since the morning until then.
+    /// A real 20:00 looks the same, so a time is moved only when the meta says it is a guess
+    /// (<see cref="HasGuessedReleaseTimes"/>). Only for a meta as the addon sent it: a second call
+    /// would take the start of the day for a guess.
     /// </remarks>
     public void ReleaseFromStartOfDay()
     {
-        if (
-            Type != StremioMediaType.Series
-            || !string.Equals(MetaProvider, "tmdb", StringComparison.OrdinalIgnoreCase)
-        )
+        if (Type != StremioMediaType.Series || !HasGuessedReleaseTimes())
             return;
 
         Released = StartOfReleaseDay(Released);
         foreach (var video in Videos ?? [])
             video.Released = StartOfReleaseDay(video.Released);
     }
+
+    /// <summary>
+    /// Whether AIOMetadata had no air time for the series: TMDB never has one, TVDB has none when
+    /// the meta names the air days without a time. Without the days it says nothing (an older
+    /// AIOMetadata, an ended series), so the times count as real. TVmaze is left out: its episodes
+    /// carry times of their own, whatever the series says.
+    /// </summary>
+    private bool HasGuessedReleaseTimes() =>
+        MetaProvider?.ToLowerInvariant() switch
+        {
+            "tmdb" => true,
+            "tvdb" => !string.IsNullOrWhiteSpace(AirDays) && string.IsNullOrWhiteSpace(AirTime),
+            _ => false,
+        };
 
     /// <summary>
     /// Midnight in the country of origin, 20 hours before the guess, but not before the release
@@ -1266,6 +1303,28 @@ public class StremioMeta
     {
         var copy = (StremioMeta)MemberwiseClone();
         copy.App_Extras = App_Extras?.Copy();
+        return copy;
+    }
+
+    /// <summary>The TMDB id this meta's own id is, or null when that is another kind of id.</summary>
+    public string? TmdbIdOfId() =>
+        Id.StartsWith("tmdb:", StringComparison.OrdinalIgnoreCase) && Id.Length > "tmdb:".Length
+            ? Id["tmdb:".Length..]
+            : null;
+
+    /// <summary>
+    /// This meta with the TMDB id it was asked for by, when its own id is not one. An addon
+    /// answers a <c>tmdb:</c> title under its IMDb id, and TMDB does not know the IMDb id of every
+    /// title it has: the TMDB id was gone for good then. Not the addon's <c>_tmdbId</c>, which has
+    /// been wrong. A copy, since the cache's meta also answers items identified as something else.
+    /// </summary>
+    public StremioMeta WithTmdbId(string? tmdbId, StremioMediaType type)
+    {
+        if (string.IsNullOrWhiteSpace(tmdbId) || type != Type || TmdbIdOfId() is not null)
+            return this;
+
+        var copy = Copy();
+        copy.KnownTmdbId = tmdbId;
         return copy;
     }
 

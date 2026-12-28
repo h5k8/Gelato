@@ -23,8 +23,11 @@ public sealed class RemoveUnplayedSearchTitlesTask(
     ILibraryManager libraryManager,
     IUserManager userManager,
     PendingSearchTitles pending,
+    PrivateSearchTitles privateTitles,
+    ItemIdLookup itemIds,
     GelatoManager manager,
     DeleteResourceFilter deleter,
+    ItemIdLookup lookup,
     ILogger<RemoveUnplayedSearchTitlesTask> log
 ) : IScheduledTask, IConfigurableScheduledTask
 {
@@ -50,6 +53,15 @@ public sealed class RemoveUnplayedSearchTitlesTask(
 
     public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
+        // A private title whose only owner was deleted would be hidden from everyone: release it.
+        // Search already reveals that the title exists, and the deleted user's watch state is gone.
+        privateTitles.ReleaseOrphans(
+            itemIds
+                .PrivateTitlesWithoutOwner()
+                .Select(id => libraryManager.GetItemById(id))
+                .OfType<BaseItem>()
+        );
+
         var cfg = GelatoPlugin.Instance!.Configuration;
         var ids = pending.Ids();
         if (!cfg.HideUnplayedSearchTitles || ids.Length == 0)
@@ -60,7 +72,7 @@ public sealed class RemoveUnplayedSearchTitlesTask(
                 ? cfg.RemoveUnplayedSearchTitlesDays
                 : Config.PluginConfiguration.DefaultRemoveUnplayedSearchTitlesDays;
         var cutoff = DateTime.UtcNow.AddDays(-days);
-        var listed = ListedIds();
+        var listed = lookup.InCollectionsAndPlaylists();
         var users = userManager.GetUsers().ToList();
         var done = 0;
         foreach (var id in ids)
@@ -93,24 +105,6 @@ public sealed class RemoveUnplayedSearchTitlesTask(
 
         progress.Report(100);
     }
-
-    // The items any collection or playlist names.
-    private HashSet<Guid> ListedIds() =>
-        [
-            .. libraryManager
-                .GetItemList(
-                    new InternalItemsQuery
-                    {
-                        IncludeItemTypes = [BaseItemKind.BoxSet, BaseItemKind.Playlist],
-                        Recursive = true,
-                        IsDeadPerson = true,
-                    }
-                )
-                .OfType<Folder>()
-                .SelectMany(f => f.LinkedChildren)
-                .Where(c => c.ItemId.HasValue)
-                .Select(c => c.ItemId!.Value),
-        ];
 
     private bool IsKept(
         BaseItem item,
