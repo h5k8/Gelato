@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Globalization;
 using Gelato.Config;
 using Gelato.Decorators;
+using Gelato.Decorators.MediaSources;
 using Gelato.Providers;
 using Gelato.RemuxDb;
 using Gelato.Services;
@@ -591,23 +592,27 @@ public sealed class GelatoManager(
     }
 
     /// <summary>The movies and series that are a catalog's own, in whatever folder they are.</summary>
-    public IReadOnlyList<BaseItem> GetCatalogItems(string catalog) =>
-        libraryManager.GetItemList(
-            new InternalItemsQuery
-            {
-                IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series],
-                HasAnyProviderId = new Dictionary<string, string>
-                {
-                    { CatalogProviderId, catalog },
-                },
-                Recursive = true,
-                ExcludeTags = [StreamTag],
-                GroupByPresentationUniqueKey = false,
-                CollapseBoxSetItems = false,
-                // skip filter marker
-                IsDeadPerson = true,
-            }
-        );
+    public IEnumerable<BaseItem> GetCatalogItems(string catalog) =>
+        libraryManager
+            .LoadInBatches(
+                libraryManager.GetItemIds(
+                    new InternalItemsQuery
+                    {
+                        IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series],
+                        HasAnyProviderId = new Dictionary<string, string>
+                        {
+                            { CatalogProviderId, catalog },
+                        },
+                        Recursive = true,
+                        ExcludeTags = [StreamTag],
+                        GroupByPresentationUniqueKey = false,
+                        CollapseBoxSetItems = false,
+                        // skip filter marker
+                        IsDeadPerson = true,
+                    }
+                )
+            )
+            .SelectMany(batch => batch);
 
     /// <summary>
     /// Moves a Gelato movie or series into <paramref name="target"/>, with what has to stay in the
@@ -794,6 +799,7 @@ public sealed class GelatoManager(
                 new InternalItemsQuery
                 {
                     AncestorIds = folderIds,
+                    OrderBy = LibraryLoads.SeparateQueries,
                     IncludeItemTypes =
                     [
                         BaseItemKind.Movie,
@@ -861,6 +867,7 @@ public sealed class GelatoManager(
                             new InternalItemsQuery
                             {
                                 AncestorIds = seriesIds,
+                                OrderBy = LibraryLoads.SeparateQueries,
                                 Recursive = true,
                                 IsDeadPerson = true,
                                 IncludeOwnedItems = true,
@@ -939,6 +946,7 @@ public sealed class GelatoManager(
                     new InternalItemsQuery
                     {
                         AncestorIds = seriesIds,
+                        OrderBy = LibraryLoads.SeparateQueries,
                         Recursive = true,
                         IsDeadPerson = true,
                         IncludeOwnedItems = true,
@@ -1083,6 +1091,7 @@ public sealed class GelatoManager(
                 {
                     IncludeItemTypes = [BaseItemKind.Movie, BaseItemKind.Series],
                     HasAnyProviderId = new Dictionary<string, string> { { ParkedProviderId, "1" } },
+                    OrderBy = LibraryLoads.SeparateQueries,
                     Recursive = true,
                     GroupByPresentationUniqueKey = false,
                     CollapseBoxSetItems = false,
@@ -1209,8 +1218,10 @@ public sealed class GelatoManager(
             IsDeadPerson = true, // skip filter marker
         };
 
+        // Ids first, which keeps the order: an import looks up several titles at a time, and one
+        // with hundreds of versions takes a gigabyte in Jellyfin's joined query.
         return libraryManager
-            .GetItemList(query)
+            .LoadByIds(libraryManager.GetItemIds(query))
             .FirstOrDefault(x =>
             {
                 return x switch
@@ -1674,6 +1685,75 @@ public sealed class GelatoManager(
         return count;
     }
 
+    /// <summary>
+    /// How many versions of a movie or episode a user's streams make, the addon's first ones.
+    /// Jellyfin loads and saves a title with all its versions, so each one makes its page, and
+    /// every listing it is in, slower. <see cref="LimitVersions"/> keeps a few more.
+    /// </summary>
+    internal const int MaxVersions = 100;
+
+    /// <summary>The titles <see cref="LimitVersions"/> has logged since the server started.</summary>
+    private readonly ConcurrentDictionary<Guid, byte> _limited = new();
+
+    /// <summary>
+    /// Cuts the streams after the first <see cref="MaxVersions"/>, but for the ones playback goes
+    /// on with: those a user is part way through, and the first of the binge group the episode
+    /// follows when none before the cut is of it. A link listed twice is one row, so it counts once.
+    /// </summary>
+    private void LimitVersions(
+        Video video,
+        Guid userId,
+        List<StremioStream> streams,
+        IReadOnlyDictionary<Guid, Video> rows
+    )
+    {
+        var seen = new HashSet<Guid>();
+        var cut = streams.FindIndex(s => seen.Add(s.GetGuid()) && seen.Count > MaxVersions);
+        if (cut < 0)
+            return;
+
+        if (_limited.TryAdd(video.Id, 0))
+        {
+            _log.LogInformation(
+                "{Name}: the addon lists {Count} streams, the first {Limit} become versions",
+                video.Name,
+                streams.Count,
+                MaxVersions
+            );
+        }
+
+        var first = streams.Take(cut).Select(s => s.GetGuid()).ToHashSet();
+        var rest = streams
+            .Skip(cut)
+            .Select(s => (Stream: s, Guid: s.GetGuid()))
+            .Where(s => !first.Contains(s.Guid))
+            .DistinctBy(s => s.Guid)
+            .ToList();
+
+        var resumed = idLookup.WithResumePoint(
+            rest.Select(s => rows.GetValueOrDefault(s.Guid)?.Id).OfType<Guid>().ToList()
+        );
+        var followed =
+            cache.TryGet(
+                GelatoCache.BingeGroups,
+                VersionOrder.BingeKey(userId, video.Id),
+                out string? group
+            )
+            && group is not null
+            && !streams.Take(cut).Any(s => s.BehaviorHints?.BingeGroup == group)
+                ? rest.Find(s => s.Stream.BehaviorHints?.BingeGroup == group).Stream
+                : null;
+
+        streams.RemoveRange(cut, streams.Count - cut);
+        streams.AddRange(
+            rest.Where(s =>
+                    ReferenceEquals(s.Stream, followed)
+                    || (rows.TryGetValue(s.Guid, out var row) && resumed.Contains(row.Id))
+                )
+                .Select(s => s.Stream)
+        );
+    }
+
     private async Task<int> SyncStreamsCore(BaseItem item, Guid userId, CancellationToken ct)
     {
         _log.LogDebug($"SyncStreams for {item.Id}");
@@ -1711,6 +1791,15 @@ public sealed class GelatoManager(
         {
             _log.LogWarning("SyncStreams: no parent, skipping");
             return 0;
+        }
+
+        // A library folder that is removed moves its movies without waiting for their syncs, and the
+        // addon can take seconds: the folder the movie is in by now, null when it waits for one.
+        var knownParentId = video.ParentId;
+        Folder? CurrentParent()
+        {
+            var current = libraryManager.GetItemById(video.Id) ?? video;
+            return current.ParentId == knownParentId ? parent : current.GetParent() as Folder;
         }
 
         var uri = StremioUri.FromBaseItem(video);
@@ -1860,6 +1949,8 @@ public sealed class GelatoManager(
             }
         }
 
+        LimitVersions(video, userId, acceptable!, existingByGuid);
+
         var rowsDone = stopwatch.Elapsed;
         var upsertedStreams = new List<Video>();
         var now = DateTime.UtcNow;
@@ -1876,6 +1967,7 @@ public sealed class GelatoManager(
         var remuxDbDone = stopwatch.Elapsed;
         var libraryOptions = libraryManager.GetLibraryOptions(video);
         var mediaInfo = new List<PendingMediaInfo>();
+        var rowParent = CurrentParent();
 
         for (var i = 0; i < acceptable.Count; i++)
         {
@@ -1935,7 +2027,7 @@ public sealed class GelatoManager(
             CopyVersionMetadata(video, streamItem);
             streamItem.Path = path;
             streamItem.IsVirtualItem = false;
-            streamItem.SetParent(parent);
+            streamItem.SetParent(rowParent);
 
             var users = streamItem.GelatoData<List<Guid>>("userIds") ?? [];
             if (!users.Contains(userId))
@@ -2058,6 +2150,19 @@ public sealed class GelatoManager(
         }
 
         persistence.SaveItems(toSave, ct);
+
+        // Moved between the look at its folder and the save: rows in the old one would be deleted
+        // with it.
+        var movedTo = CurrentParent();
+        if (movedTo?.Id != rowParent?.Id)
+        {
+            foreach (var row in kept)
+            {
+                row.SetParent(movedTo);
+            }
+
+            persistence.SaveItems(kept, ct);
+        }
 
         // Rows are loaded here straight from the database, and saved around LibraryManager: without
         // this, version pages and the source list keep getting the rows as they were cached before.
@@ -2461,16 +2566,24 @@ public sealed class GelatoManager(
         return Task.CompletedTask;
     }
 
+    private static bool HasMeaningfulWatchState(UserItemData data) =>
+        data.Played || data.PlayCount > 0 || data.PlaybackPositionTicks > 0;
+
     /// <summary>
     /// Playback through a stream row can leave watch state on the row alone, both when
     /// rows become movie versions and when a local episode replaces a virtual one.
     /// Adopt the row's state if the destination has none; otherwise retain the
     /// existing last-played-date ordering, per user.
     /// </summary>
-    private static bool HasMeaningfulWatchState(UserItemData data) =>
-        data.Played || data.PlayCount > 0 || data.PlaybackPositionTicks > 0;
-
-    private void AdoptWatchState(Video primary, IReadOnlyCollection<Video> rows)
+    /// <remarks>
+    /// With <paramref name="playedOnly"/> only a finished watch counts, and the destination keeps
+    /// its resume position: for a row whose position means another point of the destination.
+    /// </remarks>
+    private void AdoptWatchState(
+        Video primary,
+        IReadOnlyCollection<Video> rows,
+        bool playedOnly = false
+    )
     {
         if (rows.Count == 0)
             return;
@@ -2480,7 +2593,9 @@ public sealed class GelatoManager(
             try
             {
                 var best = rows.Select(r => userDataManager.GetUserData(user, r))
-                    .Where(d => d is not null && HasMeaningfulWatchState(d))
+                    .Where(d =>
+                        d is not null && (playedOnly ? d.Played : HasMeaningfulWatchState(d))
+                    )
                     .OrderByDescending(d => d!.LastPlayedDate ?? DateTime.MinValue)
                     .FirstOrDefault();
                 if (
@@ -2494,7 +2609,8 @@ public sealed class GelatoManager(
                     continue;
                 }
 
-                data.PlaybackPositionTicks = best.PlaybackPositionTicks;
+                if (!playedOnly)
+                    data.PlaybackPositionTicks = best.PlaybackPositionTicks;
                 data.Played = best.Played || data.Played;
                 data.PlayCount = Math.Max(data.PlayCount, best.PlayCount);
                 data.LastPlayedDate = best.LastPlayedDate + Services.StreamUserDataSync.CopyOffset;
@@ -2653,7 +2769,8 @@ public sealed class GelatoManager(
     /// the user adds the episode, or the tree was extended while the scan had not numbered the
     /// file yet. Nothing removed Gelato's episode then, and the season listed both from then on.
     /// What was watched on Gelato's episode moves to the file, unless the file's state is newer,
-    /// and so do playlist and collection entries.
+    /// and so do playlist and collection entries. A file of several episodes starts with its first:
+    /// the resume position of a later one would land inside that, so only a finished watch moves.
     /// </remarks>
     public void RemoveShadowedEpisodes(Series series, CancellationToken ct)
     {
@@ -2672,7 +2789,10 @@ public sealed class GelatoManager(
             .SelectMany(e =>
                 EpisodeNumbers(e).Select(n => (Season: e.ParentIndexNumber, Number: n, Episode: e))
             )
-            .GroupBy(s => (s.Season, s.Number), s => s.Episode);
+            .GroupBy(s => (s.Season, s.Number), s => s.Episode)
+            // The first episode of a file before its later ones: its position is not taken any
+            // more once a later one's newer watch is on the file.
+            .OrderBy(g => g.Key);
 
         foreach (var slot in slots)
         {
@@ -2698,7 +2818,11 @@ public sealed class GelatoManager(
                 try
                 {
                     DeleteStreamRows(added, GetStreamRows(added), ct);
-                    AdoptWatchState(local, [added]);
+                    AdoptWatchState(
+                        local,
+                        [added],
+                        playedOnly: added.IndexNumber != local.IndexNumber
+                    );
                     RerouteLinks([added], local.Id);
                     libraryManager.DeleteItem(
                         added,
@@ -2746,6 +2870,9 @@ public sealed class GelatoManager(
         var seriesRootFolder = root ?? cfg.SeriesFolder;
 
         Series series;
+
+        if (existingSeries?.IsChannelItem() == true)
+            return existingSeries;
 
         if (existingSeries is not null)
         {
@@ -3126,6 +3253,8 @@ public sealed class GelatoManager(
         {
             persistence.SaveItems(allNewEpisodes, ct);
             await ReattachWatchStateAsync(allNewEpisodes, ct).ConfigureAwait(false);
+            if (!series.HasStremioId())
+                DropPositionsPastTheEnd(allNewEpisodes);
         }
 
         foreach (var (episode, twin) in twins)
@@ -3349,55 +3478,54 @@ public sealed class GelatoManager(
 
         var sentinel = new DateTime(9999, 1, 1, 0, 0, 0, DateTimeKind.Utc);
         var now = DateTime.UtcNow;
-        const int chunkSize = 400;
         const int maxDegreeOfParallelism = 4;
 
-        static InternalItemsQuery ReleaseDateQuery() =>
-            new()
-            {
-                IncludeItemTypes =
-                [
-                    BaseItemKind.Movie,
-                    BaseItemKind.Series,
-                    BaseItemKind.Season,
-                    BaseItemKind.Episode,
-                ],
-                // Gelato's own items only: a native item has no EndDate, and writing one gives
-                // a running series an end date and stamps the 9999 sentinel on items whose
-                // premiere date the library does not know. Jellyfin's refresh only fills an
-                // empty EndDate, so those values would stay until a full metadata replace.
-                HasAnyProviderId = new Dictionary<string, string> { ["Stremio"] = string.Empty },
-            };
-
         cancellationToken.ThrowIfCancellationRequested();
-        var itemIds = libraryManager.GetItemIds(ReleaseDateQuery()).ToArray();
-        var total = 0;
+
+        // Picked in the database: a released title is never loaded, and those are nearly the whole
+        // library. A locked item keeps the dates it has, like everywhere else the plugin writes
+        // metadata (lostb1t/Gelato#73). A null EndDate only means the item is never taken for
+        // unreleased, so leaving it is safe.
+        var unreleased = idLookup.Unreleased(now);
+        var itemIds =
+            unreleased.Length == 0
+                ? []
+                : libraryManager.GetItemIds(
+                    new InternalItemsQuery
+                    {
+                        ItemIds = unreleased,
+                        IncludeItemTypes =
+                        [
+                            BaseItemKind.Movie,
+                            BaseItemKind.Series,
+                            BaseItemKind.Season,
+                            BaseItemKind.Episode,
+                        ],
+                        // Gelato's own items only: a native item has no EndDate, and writing one gives
+                        // a running series an end date and stamps the 9999 sentinel on items whose
+                        // premiere date the library does not know. Jellyfin's refresh only fills an
+                        // empty EndDate, so those values would stay until a full metadata replace.
+                        HasAnyProviderId = new Dictionary<string, string>
+                        {
+                            ["Stremio"] = string.Empty,
+                        },
+                    }
+                );
+        var total = itemIds.Count;
+        _log.LogDebug("SyncReleaseDates: loading {Count} unreleased item(s)", total);
         var processed = 0;
         var totalSaved = 0;
 
-        foreach (var batchIds in itemIds.Chunk(chunkSize))
+        foreach (var batch in libraryManager.LoadInBatches(itemIds))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            await SyncBatch(batchIds).ConfigureAwait(false);
-            processed += batchIds.Length;
-            progress?.Report(100.0 * processed / itemIds.Length);
+            await SyncBatch(batch).ConfigureAwait(false);
+            progress?.Report(100.0 * processed / total);
         }
 
-        // Keep full items in this call's scope so the next batch cannot retain them.
-        async Task SyncBatch(Guid[] batchIds)
+        async Task SyncBatch(IReadOnlyList<BaseItem> chunk)
         {
-            var query = ReleaseDateQuery();
-            query.ItemIds = batchIds;
-            var chunk = libraryManager
-                .GetItemList(query)
-                // A locked item keeps the dates it has, like everywhere else the plugin writes
-                // metadata (lostb1t/Gelato#73). A null EndDate only means the item is never taken for
-                // unreleased, so leaving it is safe.
-                .Where(m =>
-                    !m.IsLocked && (m.EndDate is null || m.EndDate >= sentinel || m.EndDate > now)
-                )
-                .ToArray();
-            total += chunk.Length;
+            processed += chunk.Count;
             var chunkResults = new System.Collections.Concurrent.ConcurrentBag<BaseItem>();
 
             await Parallel
@@ -3474,7 +3602,7 @@ public sealed class GelatoManager(
         // Unreleased items are checked again on every run, so most of them keep their date.
         _log.LogInformation(
             "SyncReleaseDates completed. Checked {Total} unreleased item(s), EndDate changed for {Count}.",
-            total,
+            processed,
             totalSaved
         );
     }
@@ -3528,7 +3656,9 @@ public sealed class GelatoManager(
                 )
                 .OfType<Series>()
                 .Where(s =>
-                    !s.HasStremioId() && GelatoStremioProvider.HasMetaId(s.ProviderIds)
+                    !s.HasStremioId()
+                    && !s.IsChannelItem()
+                    && GelatoStremioProvider.HasMetaId(s.ProviderIds)
                 )
                 .ToList()
             : [];
@@ -3620,16 +3750,31 @@ public sealed class GelatoManager(
         CancellationToken ct
     )
     {
-        var allSeries = libraryManager
-            .GetItemList(new InternalItemsQuery { IncludeItemTypes = [BaseItemKind.Series] })
+        // Most libraries have no extended local series, and then nothing is loaded.
+        var localSeries = libraryManager
+            .LoadByIds(idLookup.LocalSeriesWithStremioItems())
             .OfType<Series>()
+            .Where(s => !s.HasStremioId() && IsLocalSeries(s))
             .ToList();
-        var gelatoSeries = allSeries.Where(s => s.HasStremioId() && !IsLocalSeries(s)).ToList();
+        if (localSeries.Count == 0)
+            return;
+
+        var gelatoSeries = libraryManager
+            .GetItemList(
+                new InternalItemsQuery
+                {
+                    IncludeItemTypes = [BaseItemKind.Series],
+                    HasAnyProviderId = gelatoProviders,
+                }
+            )
+            .OfType<Series>()
+            .Where(s => s.HasStremioId() && !IsLocalSeries(s))
+            .ToList();
         if (gelatoSeries.Count == 0)
             return;
 
         string[] showIds = ["Imdb", "Tmdb", "Tvdb"];
-        foreach (var local in allSeries.Where(s => !s.HasStremioId() && IsLocalSeries(s)))
+        foreach (var local in localSeries)
         {
             ct.ThrowIfCancellationRequested();
 
@@ -3699,6 +3844,7 @@ public sealed class GelatoManager(
             .OfType<Series>()
             .Where(s =>
                 !s.HasStremioId()
+                && !s.IsChannelItem()
                 && s.Status != SeriesStatus.Continuing // continuing handled in pass 2
                 && GelatoStremioProvider.HasMetaId(s.ProviderIds)
             )
@@ -3808,6 +3954,7 @@ public sealed class GelatoManager(
                 {
                     IncludeItemTypes = [BaseItemKind.Episode],
                     AncestorIds = [series.Id],
+                    OrderBy = LibraryLoads.SeparateQueries,
                 }
             )
             .OfType<Episode>()
@@ -3935,8 +4082,15 @@ public sealed class GelatoManager(
 
     private void CleanVirtualTreeItems(CancellationToken ct)
     {
+        // CleanVirtualTreeItem has nothing to do for any other series.
         var localSeries = libraryManager
-            .GetItemList(new InternalItemsQuery { IncludeItemTypes = [BaseItemKind.Series] })
+            .LoadByIds(
+                [
+                    .. idLookup
+                        .LocalSeriesWithStremioItems()
+                        .Union(idLookup.WithTag(TreeSyncedTag)),
+                ]
+            )
             .OfType<Series>()
             .Where(s => string.IsNullOrEmpty(s.GetProviderId("Stremio")))
             .ToList();
@@ -4110,6 +4264,62 @@ public sealed class GelatoManager(
             _log.LogDebug("Reattached watch state for {Count} item(s)", reattached);
     }
 
+    /// <summary>
+    /// Clears a resume position that lies past the end of an episode just added to a local series.
+    /// </summary>
+    /// <remarks>
+    /// Jellyfin keeps the watch state of a removed file of several episodes (S01E01-E02) under the
+    /// number of the first, so Gelato's episode for that one gets it back. Stopped in a later
+    /// episode, the position is one this episode does not have. The rest of the state stays.
+    /// </remarks>
+    private void DropPositionsPastTheEnd(IEnumerable<Episode> episodes)
+    {
+        foreach (var episode in episodes)
+        {
+            if (
+                episode.RunTimeTicks is not > 0
+                || episode.UserData?.Any(d => d.PlaybackPositionTicks >= episode.RunTimeTicks)
+                    != true
+            )
+                continue;
+
+            foreach (var user in userManager.GetUsers())
+            {
+                try
+                {
+                    if (
+                        userDataManager.GetUserData(user, episode) is not { } data
+                        || data.PlaybackPositionTicks < episode.RunTimeTicks
+                    )
+                        continue;
+
+                    data.PlaybackPositionTicks = 0;
+                    userDataManager.SaveUserData(
+                        user,
+                        episode,
+                        data,
+                        UserDataSaveReason.UpdateUserData,
+                        CancellationToken.None
+                    );
+                    _log.LogDebug(
+                        "Dropped a resume position past the end of {Name} ({Id})",
+                        episode.Name,
+                        episode.Id
+                    );
+                }
+                catch (Exception ex)
+                {
+                    _log.LogWarning(
+                        ex,
+                        "Could not drop the resume position past the end of {Name} ({Id})",
+                        episode.Name,
+                        episode.Id
+                    );
+                }
+            }
+        }
+    }
+
     private async Task<BaseItem?> SaveItemAsync(BaseItem item, Folder parent, CancellationToken ct)
     {
         return (await SaveItemsAsync([item], parent, ct).ConfigureAwait(false)).FirstOrDefault();
@@ -4213,6 +4423,9 @@ public sealed class GelatoManager(
 
         if (!string.IsNullOrWhiteSpace(meta.ImdbId))
             item.SetProviderId(MetadataProvider.Imdb, meta.ImdbId);
+
+        if (meta.KnownTmdbId is not null)
+            item.SetProviderId(MetadataProvider.Tmdb, meta.KnownTmdbId);
 
         // A series' TVDB id sets its presentation key (EnrichMetaAsync).
         if (

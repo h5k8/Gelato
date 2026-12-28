@@ -101,6 +101,7 @@ export default function (view) {
   const chkHideUnplayedSearchTitles = page.querySelector('#chkHideUnplayedSearchTitles');
   const chkPrivateSearchTitles = page.querySelector('#chkPrivateSearchTitles');
   const txtAddonTimeoutSeconds = page.querySelector('#txtAddonTimeoutSeconds');
+  const chkSearchFilesFirst = page.querySelector('#chkSearchFilesFirst');
   const chkPreProbe = page.querySelector('#chkPreProbe');
   const chkRefreshVersionsAfterProbe = page.querySelector('#chkRefreshVersionsAfterProbe');
   const chkPlaybackFailover = page.querySelector('#chkPlaybackFailover');
@@ -295,6 +296,8 @@ export default function (view) {
     chkRecommendedRemoteTitles.disabled = off;
     page.querySelector('#recommendedRemoteTitlesSetting').classList.toggle('gelatoNested-off', off);
     chkHideUnplayedSearchTitles.disabled = off;
+    chkSearchFilesFirst.disabled = off;
+    page.querySelector('#searchFilesFirstSetting').classList.toggle('gelatoNested-off', off);
     page.querySelector('#hideUnplayedSearchTitlesSetting').classList.toggle('gelatoNested-off', off);
     chkPrivateSearchTitles.disabled = off;
     page.querySelector('#privateSearchTitlesSetting').classList.toggle('gelatoNested-off', off);
@@ -1036,6 +1039,7 @@ export default function (view) {
       chkHideUnplayedSearchTitles.checked = cfg.HideUnplayedSearchTitles ?? false;
       chkPrivateSearchTitles.checked = cfg.PrivateSearchTitles ?? false;
       if (txtAddonTimeoutSeconds) txtAddonTimeoutSeconds.value = cfg.AddonTimeoutSeconds || 30;
+      chkSearchFilesFirst.checked = cfg.SearchFilesFirst ?? false;
       showPersonRemoteTitles();
       if (chkPreProbe) chkPreProbe.checked = cfg.PreProbe ?? true;
       chkRefreshVersionsAfterProbe.checked = cfg.RefreshVersionsAfterProbe ?? true;
@@ -1092,6 +1096,7 @@ export default function (view) {
         const t = parseInt(txtAddonTimeoutSeconds.value, 10);
         cfg.AddonTimeoutSeconds = Number.isFinite(t) ? Math.min(600, Math.max(5, t)) : 30;
       }
+      cfg.SearchFilesFirst = chkSearchFilesFirst.checked;
       cfg.PreProbe = chkPreProbe.checked;
       cfg.RefreshVersionsAfterProbe = chkRefreshVersionsAfterProbe.checked;
       cfg.PlaybackFailover = chkPlaybackFailover.checked;
