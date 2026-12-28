@@ -23,6 +23,8 @@ public sealed class RemoveUnplayedSearchTitlesTask(
     ILibraryManager libraryManager,
     IUserManager userManager,
     PendingSearchTitles pending,
+    PrivateSearchTitles privateTitles,
+    ItemIdLookup itemIds,
     GelatoManager manager,
     DeleteResourceFilter deleter,
     ItemIdLookup lookup,
@@ -51,6 +53,15 @@ public sealed class RemoveUnplayedSearchTitlesTask(
 
     public async Task ExecuteAsync(IProgress<double> progress, CancellationToken cancellationToken)
     {
+        // A private title whose only owner was deleted would be hidden from everyone: release it.
+        // Search already reveals that the title exists, and the deleted user's watch state is gone.
+        privateTitles.ReleaseOrphans(
+            itemIds
+                .PrivateTitlesWithoutOwner()
+                .Select(id => libraryManager.GetItemById(id))
+                .OfType<BaseItem>()
+        );
+
         var cfg = GelatoPlugin.Instance!.Configuration;
         var ids = pending.Ids();
         if (!cfg.HideUnplayedSearchTitles || ids.Length == 0)
