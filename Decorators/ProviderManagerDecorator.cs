@@ -1,4 +1,5 @@
 using Gelato.Filters;
+using Gelato.Services;
 using Jellyfin.Data.Events;
 using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Entities;
@@ -15,6 +16,7 @@ public sealed class ProviderManagerDecorator(
     IProviderManager inner,
     IApplicationPaths appPaths,
     ItemEditLocks editLocks,
+    SeriesLookupsAhead seriesLookups,
     ILogger<ProviderManagerDecorator> log
 ) : IProviderManager
 {
@@ -226,10 +228,16 @@ public sealed class ProviderManagerDecorator(
     public async Task<ItemUpdateType> RefreshSingleItem(BaseItem item, MetadataRefreshOptions options, CancellationToken cancellationToken)
     {
         if (!item.HasStremioId())
-            return await inner.RefreshSingleItem(item, options, cancellationToken).ConfigureAwait(false);
+            return await RefreshWithMarks(item, options, cancellationToken).ConfigureAwait(false);
 
         using (await editLocks.EnterAsync(item.Id, cancellationToken).ConfigureAwait(false))
-            return await inner.RefreshSingleItem(SavedSince(item), options, cancellationToken).ConfigureAwait(false);
+            return await RefreshWithMarks(SavedSince(item), options, cancellationToken).ConfigureAwait(false);
+    }
+
+    private async Task<ItemUpdateType> RefreshWithMarks(BaseItem item, MetadataRefreshOptions options, CancellationToken cancellationToken)
+    {
+        using var scope = MetadataRefreshMarks.Enter(item.Id);
+        return await inner.RefreshSingleItem(item, options, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
@@ -292,7 +300,7 @@ public sealed class ProviderManagerDecorator(
         inner.GetImageProviders(item, refreshOptions);
 
     public IEnumerable<IMetadataProvider<T>> GetMetadataProviders<T>(BaseItem item, LibraryOptions libraryOptions)
-        where T : BaseItem => inner.GetMetadataProviders<T>(item, libraryOptions);
+        where T : BaseItem => seriesLookups.HandOver(inner.GetMetadataProviders<T>(item, libraryOptions));
 
     public IEnumerable<IMetadataProvider<T>> GetMetadataProviders<T>(BaseItem item, LibraryOptions libraryOptions, bool includeDisabled)
         where T : BaseItem => inner.GetMetadataProviders<T>(item, libraryOptions, includeDisabled);

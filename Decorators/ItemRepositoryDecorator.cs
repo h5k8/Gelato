@@ -54,6 +54,8 @@ public sealed class GelatoItemRepository(
     public QueryResult<BaseItem> GetItems(InternalItemsQuery filter)
     {
         filter = ApplyFilters(filter);
+        if (ListsSearchMatches(filter))
+            return new QueryResult<BaseItem>();
         if (!MayHoldManyVersions(filter))
             return inner.GetItems(filter);
 
@@ -90,9 +92,25 @@ public sealed class GelatoItemRepository(
     public IReadOnlyList<BaseItem> GetItemList(InternalItemsQuery filter)
     {
         filter = ApplyFilters(filter);
+        if (ListsSearchMatches(filter))
+            return [];
         return MayHoldManyVersions(filter)
             ? GetIdsThenItems(filter)
             : inner.GetItemList(filter);
+    }
+
+    /// <summary>
+    /// Whether the query is a search's listing of its matches. It is answered with their ids, in
+    /// <see cref="SearchListing"/>, and no items.
+    /// </summary>
+    private bool ListsSearchMatches(InternalItemsQuery filter)
+    {
+        var listing = _http.ReadRequest(ctx => SearchListing.Find(ctx, filter.ItemIds), null);
+        if (listing is null)
+            return false;
+
+        listing.Ids = inner.GetItemIdsList(filter);
+        return true;
     }
 
     private IReadOnlyList<BaseItem> GetIdsThenItems(InternalItemsQuery filter) =>
@@ -212,8 +230,7 @@ public sealed class GelatoItemRepository(
         if (!isListingIntent)
             return filter;
 
-        var filterUnreleased = GelatoPlugin.Instance!.Configuration.FilterUnreleased;
-        var bufferDays = GelatoPlugin.Instance.Configuration.FilterUnreleasedBufferDays;
+        var bufferDays = GelatoPlugin.Instance!.Configuration.FilterUnreleasedBufferDays;
         var hasIncludeTypes = includeTypes.Length != 0;
         var isStreamTagQuery = filter.Tags.Contains(
             GelatoManager.StreamTag,
@@ -248,15 +265,25 @@ public sealed class GelatoItemRepository(
         // drops the episodes of a series the filter hides.
         if (
             filter.MaxPremiereDate is not null
-            || !filterUnreleased
             || _http.ReadRequest(ctx => ctx.IsUpcomingEpisodes(), false)
         )
             return filter;
 
         var isPremiereFilteredQuery =
             !hasIncludeTypes || includeTypes.Intersect(PremiereFilterMediaKinds).Any();
-        if (!isPremiereFilteredQuery)
-            return filter;
+        if (isPremiereFilteredQuery)
+            ExcludeUnreleased(filter);
+
+        return filter;
+    }
+
+    /// <summary>
+    /// Leaves the unreleased Gelato items out of a listing while the filter is on.
+    /// </summary>
+    private void ExcludeUnreleased(InternalItemsQuery filter)
+    {
+        if (GelatoPlugin.Instance?.Configuration is not { FilterUnreleased: true } config)
+            return;
 
         // Gelato items carry their release in EndDate (digital for movies, premiere for
         // series/episodes; sentinel 9999 = no release date known). Setting MaxEndDate on the query
@@ -267,11 +294,9 @@ public sealed class GelatoItemRepository(
         // StremioMeta.IsReleased reads it for the addon search. Adding the days to the cutoff
         // instead of subtracting them listed items that many days *before* their release: a buffer
         // of 120 put a film premiering in 89 days into the library.
-        var unreleased = GetUnreleasedGelatoIds(ReleaseCutoff(bufferDays));
+        var unreleased = GetUnreleasedGelatoIds(ReleaseCutoff(config.FilterUnreleasedBufferDays));
         if (unreleased.Length > 0)
             filter.ExcludeItemIds = [.. filter.ExcludeItemIds, .. unreleased];
-
-        return filter;
     }
 
     /// <summary>
@@ -359,15 +384,15 @@ public sealed class GelatoItemRepository(
     }
 
     /// <summary>
-    /// Leaves the titles opened from search and never played out of a listing, unless the listing
-    /// is a search: a search still finds them.
+    /// Leaves the titles opened from search and not added to the library yet out of a listing,
+    /// unless the listing is a search: a search still finds them.
     /// </summary>
     private void ExcludePending(InternalItemsQuery filter)
     {
         ExcludePrivate(filter);
 
         if (
-            !GelatoPlugin.Instance!.Configuration.HideUnplayedSearchTitles
+            !GelatoPlugin.Instance!.Configuration.HidesSearchTitles
             || _http.ReadRequest(ctx => ctx.IsSearchRequest(), true)
         )
             return;
@@ -410,7 +435,7 @@ public sealed class GelatoItemRepository(
     /// series' seasons and episodes with it. Empty while the setting is off.
     /// </summary>
     public IReadOnlySet<Guid> GetPendingIds() =>
-        GelatoPlugin.Instance?.Configuration.HideUnplayedSearchTitles == true
+        GelatoPlugin.Instance?.Configuration.HidesSearchTitles == true
             ? GetPending().Set
             : new HashSet<Guid>();
 
@@ -506,7 +531,7 @@ public sealed class GelatoItemRepository(
     /// counting every movie in the database, so also an unreleased one or one opened from search
     /// that Gelato keeps out of listings, and it never deletes one or takes a movie out of it.
     /// That listed collections of one movie (or none). Collections a user or a catalog made are
-    /// left alone.
+    /// left alone, whatever their name.
     /// </remarks>
     public IReadOnlySet<Guid> GetThinCollectionIds()
     {
@@ -568,6 +593,11 @@ public sealed class GelatoItemRepository(
     )
     {
         ExcludePending(filter);
+        // The limit is applied in this query: titles dropped from its answer
+        // (HiddenListingFilter) left the row short, or empty after an import of upcoming titles.
+        // The shows' row is chosen from episodes, whose own dates the set goes by.
+        if (_http.ReadRequest(ctx => ctx.IsApiListing() || ctx.IsHomeScreenSectionListing(), false))
+            ExcludeUnreleased(filter);
         if (!MayHoldManyVersions(filter))
             return inner.GetLatestItemList(filter, collectionType);
 

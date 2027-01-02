@@ -5,9 +5,12 @@ using MediaBrowser.Controller.Dto;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
 using MediaBrowser.Controller.Library;
+using MediaBrowser.Model.Dto;
+using MediaBrowser.Model.MediaInfo;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Filters;
+using Microsoft.AspNetCore.Mvc.Infrastructure;
 using Microsoft.Extensions.Logging;
 
 namespace Gelato.Filters;
@@ -16,10 +19,11 @@ public class InsertActionFilter(
     GelatoManager manager,
     IUserManager userManager,
     ILibraryManager libraryManager,
-    PendingSearchTitles pendingTitles,
     PrivateSearchTitles privateTitles,
     ParentalRatings parental,
     SearchActionFilter search,
+    SeriesLookupsAhead seriesLookups,
+    Timings timings,
     ILogger<InsertActionFilter> log
 ) : IAsyncActionFilter, IOrderedFilter
 {
@@ -31,9 +35,10 @@ public class InsertActionFilter(
         ActionExecutionDelegate inner
     )
     {
+        var viewer = ctx.TryGetUserId(out var viewerId) ? userManager.GetUserById(viewerId) : null;
         // The action runs with the media source it names kept for the request (see
         // KeepMediaSourceId), taken after the ids below are redirected.
-        Task<ActionExecutedContext> next()
+        async Task<ActionExecutedContext> next()
         {
             // A client plays the version it listed, whose row a stream sync may have replaced
             // since. Not for writes: deleting a version that is gone must not delete another.
@@ -46,7 +51,29 @@ public class InsertActionFilter(
                 );
             }
             KeepMediaSourceId(ctx);
-            return inner();
+
+            // Opening a private title shares it for future listings. Use the resolved id, and
+            // only share after Jellyfin has successfully answered an open, not a menu or write.
+            var canShare = viewer is not null
+                && PrivateSearchTitles.IsEnabled()
+                && ctx.ListsMediaSources()
+                && !ctx.HttpContext.IsItemMenuRead();
+            var openedId = canShare && ctx.TryGetRouteGuid(out var resolved) ? resolved : Guid.Empty;
+            var answered = await inner();
+            if (
+                viewer is not null
+                && openedId != Guid.Empty
+                && !answered.Canceled
+                && answered.Exception is null
+                && answered.Result is not IStatusCodeActionResult { StatusCode: < 200 or >= 300 }
+                && answered.Result is ObjectResult
+                {
+                    Value: BaseItemDto or PlaybackInfoResponse { ErrorCode: null, MediaSources.Count: > 0 }
+                }
+                && libraryManager.GetItemById<BaseItem>(openedId, viewer) is { } opened
+            )
+                privateTitles.Share(opened, viewer.Id);
+            return answered;
         }
 
         // An add to a collection or a playlist, or the creation of one, names its items in a list,
@@ -62,24 +89,6 @@ public class InsertActionFilter(
         // id goes to the item the result became, whatever the action. Not to one this user cannot
         // see: a title opened into the user's own folder that a catalog import took back to a
         // library the user cannot open answered 404. That id goes on below as a search result.
-        var viewer = ctx.TryGetUserId(out var viewerId) ? userManager.GetUserById(viewerId) : null;
-
-        // A private title someone else opened (PrivateSearchTitles) reaches this user only
-        // through search, which answers with the item itself once it is in the library: opening
-        // its page or playing it puts it into this user's listings too.
-        if (
-            viewer is not null
-            && PrivateSearchTitles.IsEnabled()
-            && ctx.GetActionName()
-                is "GetItem"
-                    or "GetItemLegacy"
-                    or "GetPlaybackInfo"
-                    or "GetPostedPlaybackInfo"
-            && !ctx.HttpContext.IsItemMenuRead()
-            && ctx.TryGetRouteGuid(out var openedId)
-            && libraryManager.GetItemById(openedId) is { } opened
-        )
-            privateTitles.Share(opened, viewer.Id);
         if (
             ctx.RedirectGuids(searchId =>
                 manager.GetInsertedId(searchId) is { } id
@@ -190,20 +199,47 @@ public class InsertActionFilter(
         // applied again behind it, by the same call that runs the refresh the insert would queue.
         var wantsPlayed =
             stremioMeta.Type == StremioMediaType.Series ? ctx.WantsPlayedState() : null;
-        var baseItem = await InsertAsync(
-            guid,
-            stremioMeta,
-            userId,
-            user,
-            copy,
-            refreshItem: wantsPlayed is null,
-            streamSyncFollows: ctx.ListsMediaSources(),
-            pending: true
+        var timing = timings.Start(
+            stremioMeta.Type == StremioMediaType.Series
+                ? TimedOperation.OpenSeries
+                : TimedOperation.OpenMovie
         );
-        if (baseItem is not null)
+        BaseItem? baseItem;
+        try
+        {
+            baseItem = await InsertAsync(
+                guid,
+                stremioMeta,
+                userId,
+                user,
+                copy,
+                refreshItem: wantsPlayed is null,
+                streamSyncFollows: ctx.ListsMediaSources(),
+                pending: true,
+                timing: timing
+            );
+        }
+        catch (Exception ex)
+        {
+            if (timing[TimedPhase.Meta] == 0)
+                timing.Mark(TimedPhase.Meta);
+            timing.Failed(ex, ctx.HttpContext.RequestAborted);
+            throw;
+        }
+        if (baseItem is null)
+            timing.Failed();
+        else
             Redirect(baseItem.Id);
 
-        await next();
+        // What a playback started from the result waits for next is timed as its own.
+        if (ctx.HttpContext.IsPlaybackInfoAction())
+            timing.Done();
+        var answered = await next();
+        timing.Mark(TimedPhase.Page);
+        if (answered.Exception is { } failure)
+            timing.Failed(failure, ctx.HttpContext.RequestAborted);
+        else
+            timing.Done();
 
         if (baseItem is not null && wantsPlayed is bool played)
         {
@@ -215,7 +251,7 @@ public class InsertActionFilter(
     {
         var cfg = GelatoPlugin.Instance!.GetConfig(userId);
 
-        if (cfg.ExtendLocalSeriesTrees)
+        if (manager.ExtendsLocalTree(cfg, series))
         {
             if (manager.HasExtendedTree(series))
             {
@@ -247,7 +283,8 @@ public class InsertActionFilter(
         }
         else
         {
-            // Setting disabled — clean any virtual items that may exist for this series
+            // Setting disabled, or not for this library — clean any virtual items that may exist
+            // for this series
             manager.CleanVirtualTreeItem(series, ct);
         }
     }
@@ -259,7 +296,8 @@ public class InsertActionFilter(
         User user,
         bool refreshItem = true,
         bool copy = false,
-        bool pending = false
+        bool pending = false,
+        Timing? timing = null
     )
     {
         BaseItem? baseItem = null;
@@ -279,7 +317,9 @@ public class InsertActionFilter(
                     false,
                     ct,
                     copy,
-                    savePeople: true
+                    savePeople: true,
+                    pending: pending,
+                    timing: timing
                 );
             }
         );
@@ -288,16 +328,8 @@ public class InsertActionFilter(
         {
             log.LogInformation("inserted new media: {Name}", baseItem.Name);
 
-            // Opened, not played: kept out of the library's listings until someone plays it.
-            if (pending && GelatoPlugin.Instance!.Configuration.HideUnplayedSearchTitles)
-                pendingTitles.Add(baseItem);
-
             // Opened from search: listed for this user only (PrivateSearchTitles).
             privateTitles.Claim(baseItem, user.Id);
-        }
-        else if (baseItem is not null)
-        {
-            privateTitles.Share(baseItem, user.Id);
         }
 
         return baseItem;
@@ -391,7 +423,6 @@ public class InsertActionFilter(
 
         log.LogInformation("Media already exists; redirecting to canonical id {Id}", existing.Id);
         manager.RememberInsertedId(guid, existing.Id);
-        privateTitles.Share(existing, userId);
         return existing;
     }
 
@@ -406,7 +437,8 @@ public class InsertActionFilter(
         bool copy,
         bool refreshItem = true,
         bool streamSyncFollows = false,
-        bool pending = false
+        bool pending = false,
+        Timing? timing = null
     )
     {
         var isSeries = stremioMeta.Type == StremioMediaType.Series;
@@ -422,9 +454,16 @@ public class InsertActionFilter(
         if (streamSyncFollows)
             manager.StartStreamSyncAhead(stremioMeta, userId);
 
+        // A series is refreshed before it is answered: TMDB and OMDb are asked next to the meta too.
+        using var lookups =
+            isSeries && manager.IntoBaseItem(stremioMeta) is Series result
+                ? seriesLookups.Start(result, root)
+                : null;
+
         // Fetch full metadata
         var cfg = GelatoPlugin.Instance!.GetConfig(userId);
         var meta = await cfg.Stremio.GetMetaAsync(stremioMeta);
+        timing?.Mark(TimedPhase.Meta);
         if (meta is null)
         {
             log.LogError(
@@ -442,8 +481,10 @@ public class InsertActionFilter(
             user,
             refreshItem,
             copy,
-            pending
+            pending,
+            timing
         );
+        timing?.Mark(TimedPhase.Import);
         if (baseItem is not null)
         {
             manager.RememberInsertedId(guid, baseItem.Id);

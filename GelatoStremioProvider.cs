@@ -25,8 +25,10 @@ public class GelatoStremioProvider(
     private StremioCatalog? _movieSearchCatalog;
     private StremioCatalog? _seriesSearchCatalog;
     // The memos are regions of the cache (Services/GelatoCache.cs). The addon's metas are per
-    // addon URL; TMDB's answers do not depend on the addon.
-    private string MetaKey(string id) => $"{baseUrl}|{id.ToLowerInvariant()}";
+    // addon URL and type, as the request is: TMDB numbers movies and series apart, so tmdb:550 is
+    // one of each. TMDB's answers do not depend on the addon.
+    private string MetaKey(StremioMediaType mediaType, string id) =>
+        $"{baseUrl}|{mediaType}|{id.ToLowerInvariant()}";
 
     private static string TmdbKey(string kind, string id) => $"{kind}|{id.ToLowerInvariant()}";
 
@@ -171,7 +173,7 @@ public class GelatoStremioProvider(
         return await cache
             .GetOrAddAsync(
                 Services.GelatoCache.Addon,
-                MetaKey(id),
+                MetaKey(mediaType, id),
                 () => addon.GetMetaAsync(id, mediaType),
                 ttl: ttl
             )
@@ -1747,6 +1749,42 @@ public class StremioStream
     public JsonElement? StreamData { get; set; }
 
     /// <summary>
+    /// Whether <see cref="Url"/> was built by <see cref="UseStreamingServer"/>.
+    /// </summary>
+    [JsonIgnore]
+    public bool OnStreamingServer { get; private set; }
+
+    /// <summary>
+    /// Gives a torrent stream, an info hash without a link, the link a Stremio streaming server
+    /// serves its file at: <c>/{infoHash}/{fileIdx}</c>, where -1 lets the server pick the
+    /// largest video file, with the stream's sources as <c>tr</c> parameters, prefixes included,
+    /// as Stremio's own client sends them.
+    /// </summary>
+    public void UseStreamingServer(string? streamingServerUrl)
+    {
+        if (
+            !string.IsNullOrWhiteSpace(Url)
+            || !IsInfoHash(InfoHash)
+            || StreamLinks.AsHttpUri(streamingServerUrl) is null
+        )
+        {
+            return;
+        }
+
+        var query = string.Join(
+            '&',
+            (Sources ?? []).Select(s => "tr=" + Uri.EscapeDataString(s))
+        );
+
+        Url =
+            $"{streamingServerUrl!.TrimEnd('/')}/{InfoHash!.ToLowerInvariant()}/{StreamingServerFileIdx}"
+            + (query.Length > 0 ? "?" + query : "");
+        OnStreamingServer = true;
+    }
+
+    private int StreamingServerFileIdx => FileIdx ?? -1;
+
+    /// <summary>
     /// Whether the stream's debrid service has the file (AIOStreams'
     /// <c>streamData.service.cached</c>); null when the stream does not say. A stream that is
     /// not cached answers with the service's short "not cached" clip.
@@ -1759,6 +1797,16 @@ public class StremioStream
         && cached.ValueKind is JsonValueKind.True or JsonValueKind.False
             ? cached.GetBoolean()
             : null;
+
+    /// <summary>
+    /// Whether the entry is a button rather than a stream of the title, such as "Refresh Library"
+    /// (AIOStreams' <c>streamData.type</c>). Its link is as valid as a stream's.
+    /// </summary>
+    public bool IsInfo() =>
+        StreamData is { ValueKind: JsonValueKind.Object } data
+        && data.TryGetProperty("type", out var type)
+        && type.ValueKind == JsonValueKind.String
+        && type.ValueEquals("info");
 
     /// <summary>
     /// What identifies the stream's file for RemuxDB. The torrent comes from AIOStreams'
@@ -1840,9 +1888,15 @@ public class StremioStream
     {
         string key;
 
+        // A streaming server link changes with the server's address and the trackers listed;
+        // the file it plays does not.
+        if (OnStreamingServer)
+        {
+            key = $"{InfoHash!.ToLowerInvariant()}/{StreamingServerFileIdx}";
+        }
         // Prefer URL identity when a direct URL exists, even if InfoHash is present.
         // Some providers attach the same InfoHash to multiple hosters (e.g. Dropload/SuperVideo).
-        if (!string.IsNullOrEmpty(Url))
+        else if (!string.IsNullOrEmpty(Url))
         {
             key = Url;
         }
