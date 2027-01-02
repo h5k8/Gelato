@@ -9,6 +9,14 @@
     "imageUrl": "https://raw.githubusercontent.com/lostb1t/Gelato/main/banner.png",
     "versions": [
       {
+        "version": "0.26.34.1",
+        "changelog": "Fork build f924ff0 (upstream main + fork commits).",
+        "targetAbi": "12.1.0.0",
+        "sourceUrl": "https://github.com/h5k8/Gelato/releases/download/h5k8-v0.26.34.1/gelato_0.26.34.1.zip",
+        "checksum": "4da3e2deff1767a338f85396b322b499",
+        "timestamp": "2027-01-02T13:26:44Z"
+      },
+      {
         "version": "0.26.31.2001",
         "changelog": "Fork build f84a596 (upstream main + fork commits).",
         "targetAbi": "12.1.0.0",
